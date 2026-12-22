@@ -1,8 +1,8 @@
 # Publish this repo's static HTML to https://pages.rootiest.dev/<repo>/.
 #
-# Runs on Gitea only: the racknerd runner's "pages" label is a container job
-# that may mount the Caddy web root (~/docker/caddy/pages, the runner's only
-# valid_volumes entry). Gitea mirrors this repo to GitHub, which also sees
+# Runs on Gitea only, on Prometheus's runner: it pipes the built tree over SSH to Atlas, whose
+# pages-publish key may run only pages-receive, which swaps it in (rootiest-infra docs/pages-publish.md).
+# Gitea mirrors this repo to GitHub, which also sees
 # this file, so the job is skipped there; a skipped job costs nothing and
 # leaves no pending status.
 #
@@ -28,11 +28,8 @@ env:
 jobs:
   publish:
     if: github.server_url != 'https://github.com'
-    runs-on: pages
-    container:
-      image: docker.gitea.com/runner-images:ubuntu-latest
-      volumes:
-        - /home/rootiest/docker/caddy/pages:/pages
+    # Prometheus's runner: its job containers reach Atlas over the tailnet (rootiest-infra docs/pages-publish.md)
+    runs-on: prometheus
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,11 +37,14 @@ jobs:
       - name: Publish
         # act_runner defaults to sh; the loop below reads PAGES with <<<.
         shell: bash
+        env:
+          PAGES_SSH_KEY: ${{ secrets.PAGES_SSH_KEY }}
+          PAGES_KNOWN_HOSTS: ${{ vars.PAGES_KNOWN_HOSTS }}
         run: |
-          dest="/pages/${GITHUB_REPOSITORY#*/}"
+          site="${GITHUB_REPOSITORY#*/}"
           # Stage everything first, then swap it in, so the site never shows
           # a half-copied tree and files dropped from PAGES disappear.
-          stage="$(mktemp -d /pages/.stage.XXXXXX)"
+          stage="$(mktemp -d)"
           trap 'rm -rf "$stage"' EXIT
           while read -r src dst; do
             [ -n "$src" ] || continue
@@ -52,9 +52,10 @@ jobs:
             echo "https://pages.rootiest.dev/${GITHUB_REPOSITORY#*/}/$dst"
           done <<< "$PAGES"
           chmod 755 "$stage"
-          # Files belong to the server user (uid 1000), not the job's root.
-          chown -R 1000:1000 "$stage"
-          rm -rf "$dest.old"
-          [ -e "$dest" ] && mv "$dest" "$dest.old"
-          mv "$stage" "$dest"
-          rm -rf "$dest.old"
+          # Atlas's pages-publish key may run only pages-receive, which swaps the tree in as pages/<site>/ (rootiest-infra docs/pages-publish.md).
+          key="$(mktemp)" hosts="$(mktemp)"
+          trap 'rm -rf "$stage" "$key" "$hosts"' EXIT
+          printf '%s\n' "$PAGES_SSH_KEY" >"$key"
+          printf '%s\n' "$PAGES_KNOWN_HOSTS" >"$hosts"
+          tar -C "$stage" -czf - . | ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$hosts" rootiest@100.113.47.58 publish "$site"
